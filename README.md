@@ -43,6 +43,7 @@
 
 **Download**
 - **YouTube, SoundCloud, Vimeo and 1000+ sites** through [yt-dlp](https://github.com/yt-dlp/yt-dlp), as **MP3** with cover art and tags, **M4A** or **MP4 video**. Whole playlists work too.
+- **Automatic retries** when a download fails. If something still can't be downloaded, Morph tells you why, shows the full log and lets you retry just that.
 
 **Built to work with [Oído](https://github.com/stgermanrobert/oido)**
 - Every finished file has an **Analyze** button that opens it in Oído, its sister app, to see the spectrogram and the **real quality**: how much YouTube trimmed off, for instance.
@@ -81,6 +82,8 @@ py src/morph.py
 
 **Translations.** English is the source language; Spanish and Russian live in [`src/locales.py`](src/locales.py). `py tools/i18n_check.py` fails if any string is missing or a placeholder doesn't match, and CI runs it on every build.
 
+**Tests.** `py -m unittest discover tests` runs the real yt-dlp and FFmpeg against a local server that fails on purpose. CI runs them too.
+
 **Automated builds.** Every `v*` tag triggers the [GitHub Actions workflow](.github/workflows/build.yml) on Windows:
 1. Checks that every translation is complete.
 2. Builds with PyInstaller and bundles FFmpeg (static GPL build by [BtbN](https://github.com/BtbN/FFmpeg-Builds)) and [Deno](https://deno.com), which yt-dlp needs for YouTube.
@@ -96,6 +99,7 @@ src/
   ui_icons.py       vector UI icons
   app_runtime.py    paths, bundled binaries, typeface, taskbar icon
 packaging/          PyInstaller, Inno Setup, installer artwork
+tests/              download tests (retries, fallbacks, resuming)
 tools/              translation checker
 ```
 

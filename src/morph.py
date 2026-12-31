@@ -18,24 +18,30 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import traceback
+import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 import app_runtime as RT  # noqa: I001  (first: puts the bundled FFmpeg and Deno on PATH)
-from PySide6.QtCore import QObject, QProcess, QRunnable, QSettings, QSize, Qt, QThreadPool, QUrl, Signal
+from PySide6.QtCore import (
+    QObject, QProcess, QRunnable, QSettings, QSize, QStandardPaths, Qt, QThreadPool, QUrl, Signal,
+)
 from PySide6.QtGui import QDesktopServices, QFont, QKeySequence, QShortcut
 import i18n
 import locales
 from i18n import tr
 from ui_icons import icon
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
     QStackedWidget, QVBoxLayout, QWidget,
 )
 
 APP = "Morph"
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 REPO_URL = "https://github.com/stgermanrobert/morph"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # oculta consolas en Windows
 FFMPEG = shutil.which("ffmpeg")
@@ -167,6 +173,112 @@ def fmt_time(sec: float) -> str:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+#  Download errors and log
+# ──────────────────────────────────────────────────────────────────────────────
+class Canceled(Exception):
+    """The user pressed Cancel."""
+
+
+class NotFound(Exception):
+    """The search worked but returned nothing."""
+
+
+# First match wins. "blocked" goes first: YouTube words its rate limit as "Video unavailable… try again later".
+ERROR_KINDS = (
+    ("blocked", ("not a bot", "error 429", "too many requests", "rate-limit", "rate limit", "try again later")),
+    ("invalid", ("unsupported url", "is not a valid url")),
+    ("refused", ("error 403", "requested format is not available")),
+    ("restricted", ("confirm your age", "age-restricted", "private video", "video is private", "members-only",
+                    "join this channel", "requires payment", "sign in", "login required")),
+    ("unavailable", ("video unavailable", "not available", "isn't available", "has been removed", "been terminated",
+                     "error 404", "error 410")),
+    ("network", ("timed out", "timeout", "connection", "urlopen error", "unable to connect", "getaddrinfo",
+                 "name resolution", "error 5", "incomplete", "ssl", "remote end closed")),
+)
+PERMANENT = {"invalid", "restricted", "unavailable"}   # the same video will fail again: no point in waiting
+
+
+def error_text(e) -> str:
+    text = re.sub(r"\x1b\[[0-9;]*m", "", str(e) or repr(e))
+    return re.sub(r"^(ERROR:\s*)+", "", text).strip()
+
+
+def classify(e) -> str:
+    if isinstance(e, NotFound):
+        return "notfound"
+    text = error_text(e).lower()
+    return next((kind for kind, marks in ERROR_KINDS if any(m in text for m in marks)), "other")
+
+
+@dataclass
+class Failure:
+    label: str
+    kind: str
+    error: str = ""
+
+    def reason(self) -> str:
+        known = {
+            "notfound": tr("No results on YouTube"),
+            "blocked": tr("YouTube is limiting this connection. Wait a while before retrying"),
+            "refused": tr("YouTube refused the download"),
+            "restricted": tr("The video is private or requires signing in"),
+            "unavailable": tr("The video isn't available"),
+            "network": tr("Connection problem"),
+        }
+        return known.get(self.kind) or self.error[:200] or tr("Unknown error")
+
+
+def log_dir() -> Path:
+    base = QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation) or str(Path.home() / f".{APP.lower()}")
+    return Path(base) / "logs"
+
+
+class JobLog:
+    """Everything that happens in one download. It is also the logger object yt-dlp writes to."""
+    KEEP = 30
+
+    def __init__(self):
+        self.lines: list[str] = []
+        self.errors: list[str] = []
+        self.path: Path | None = None
+
+    def write(self, text: str):
+        for line in str(text).splitlines() or [""]:
+            self.lines.append(f"{time.strftime('%H:%M:%S')}  {line}")
+
+    # yt-dlp logger interface
+    def debug(self, msg):
+        if not msg.startswith("[debug] "):
+            self.write("    " + error_text(msg))
+
+    info = debug
+
+    def warning(self, msg):
+        self.write("    WARNING: " + error_text(msg))
+
+    def error(self, msg):
+        self.errors.append(error_text(msg))
+        self.write("    ERROR: " + error_text(msg))
+
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+    def save(self):
+        try:
+            if self.path is None:
+                d = log_dir()
+                d.mkdir(parents=True, exist_ok=True)
+                fd, name = tempfile.mkstemp(prefix=time.strftime("%Y%m%d-%H%M%S_"), suffix=".log", dir=d)
+                os.close(fd)
+                self.path = Path(name)
+                for old in sorted(d.glob("*.log"))[:-self.KEEP]:
+                    old.unlink(missing_ok=True)
+            self.path.write_text(self.text(), encoding="utf-8")
+        except OSError:
+            pass   # a log that can't be saved must never break a download
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 #  Spotify without the API: public metadata (embed page / meta tags) → YouTube search
 # ──────────────────────────────────────────────────────────────────────────────
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -259,65 +371,100 @@ def _track(d: dict, album="", cover="") -> dict:
             "duration": _duration(d), "album": album, "cover": _cover(d) or cover}
 
 
-def spotify_tracks(url: str) -> tuple[str, list[dict]]:
-    """Returns (collection name, [tracks]) using only Spotify's public pages."""
-    if "spotify.link" in url or "spoti.fi" in url:   # short links from the app
-        _, url = http_get(url)
-    m = SP_RE.search(url)
-    if not m:
-        raise RuntimeError(tr("Unrecognized Spotify link (track, album or playlist)"))
-    kind, sid = m.groups()
+def _read_embed(kind: str, sid: str) -> tuple[str, list[dict]]:
     uri = f"spotify:{kind}:{sid}"
-    tracks, name = [], ""
-    try:
-        html, _ = http_get(f"https://open.spotify.com/embed/{kind}/{sid}")
-        dicts = [d for blob in _json_blobs(html) for d in _walk(blob)]
-        entity = next((d for d in dicts if d.get("uri") == uri and (d.get("name") or d.get("title"))), None)
-        if entity is None:
-            entity = next((d for d in dicts if isinstance(d.get("trackList"), list)), None)
-        if entity:
-            name = (entity.get("name") or entity.get("title") or "").strip()
-            if kind == "track":
-                tracks = [_track(entity)]
-            else:
-                album = name if kind == "album" else ""
-                cov = _cover(entity) if kind == "album" else ""
-                items = entity.get("trackList")
-                if not isinstance(items, list):
-                    items = [d for d in _walk(entity) if str(d.get("uri", "")).startswith("spotify:track:")]
-                seen = set()
-                for it in items:
-                    if isinstance(it, dict) and it.get("uri") not in seen and (it.get("title") or it.get("name")):
-                        seen.add(it.get("uri"))
-                        tracks.append(_track(it, album, cov))
-                        if kind == "album":
-                            tracks[-1]["num"] = len(tracks)
-    except Exception:  # noqa: BLE001  → fall back to plan B
-        tracks = []
-    if not tracks and kind == "track":   # plan B: meta tags of the regular page
-        html, _ = http_get(f"https://open.spotify.com/track/{sid}")
-
-        def meta(prop):
-            mm = re.search(rf'<meta[^>]+(?:property|name)="{re.escape(prop)}"[^>]+content="([^"]*)"', html)
-            return __import__("html").unescape(mm.group(1)) if mm else ""
-        title, desc = meta("og:title"), meta("og:description")
-        parts = [p.strip() for p in desc.split("·")]
-        dur = meta("music:duration")
-        if title:
-            tracks = [{"title": title, "artists": [parts[0]] if parts and parts[0] else [],
-                       "duration": float(dur) if dur.isdigit() else 0.0,
-                       "album": parts[1] if len(parts) > 2 else "", "cover": meta("og:image")}]
-            name = title
-    tracks = [t for t in tracks if t["title"]]
-    if not tracks:
-        raise RuntimeError(tr("Couldn't read Spotify's public page (private playlist?)"))
+    html, _ = http_get(f"https://open.spotify.com/embed/{kind}/{sid}")
+    dicts = [d for blob in _json_blobs(html) for d in _walk(blob)]
+    entity = next((d for d in dicts if d.get("uri") == uri and (d.get("name") or d.get("title"))), None)
+    if entity is None:
+        entity = next((d for d in dicts if isinstance(d.get("trackList"), list)), None)
+    if not entity:
+        return "", []
+    name = (entity.get("name") or entity.get("title") or "").strip()
+    if kind == "track":
+        return name, [_track(entity)]
+    album = name if kind == "album" else ""
+    cov = _cover(entity) if kind == "album" else ""
+    items = entity.get("trackList")
+    if not isinstance(items, list):
+        items = [d for d in _walk(entity) if str(d.get("uri", "")).startswith("spotify:track:")]
+    seen, tracks = set(), []
+    for it in items:
+        if isinstance(it, dict) and it.get("uri") not in seen and (it.get("title") or it.get("name")):
+            seen.add(it.get("uri"))
+            tracks.append(_track(it, album, cov))
+            if kind == "album":
+                tracks[-1]["num"] = len(tracks)
     return name, tracks
 
 
-def pick_match(entries: list[dict], t: dict) -> dict | None:
-    """Picks the closest YouTube result: duration, official channel (- Topic), no odd versions."""
-    tl, best = t["title"].lower(), None
+def _read_meta(sid: str) -> tuple[str, list[dict]]:
+    """Plan B for single tracks: meta tags of the regular page."""
+    html, _ = http_get(f"https://open.spotify.com/track/{sid}")
+
+    def meta(prop):
+        mm = re.search(rf'<meta[^>]+(?:property|name)="{re.escape(prop)}"[^>]+content="([^"]*)"', html)
+        return __import__("html").unescape(mm.group(1)) if mm else ""
+    title, desc = meta("og:title"), meta("og:description")
+    if not title:
+        return "", []
+    parts = [p.strip() for p in desc.split("·")]
+    dur = meta("music:duration")
+    return title, [{"title": title, "artists": [parts[0]] if parts and parts[0] else [],
+                    "duration": float(dur) if dur.isdigit() else 0.0,
+                    "album": parts[1] if len(parts) > 2 else "", "cover": meta("og:image")}]
+
+
+PUBLIC_PAGE_LIMIT = 100   # the public page never lists more tracks than this
+
+
+def spotify_tracks(url: str, tries=1, pause=time.sleep, log=lambda _text: None) -> tuple[str, list[dict]]:
+    """Returns (collection name, [tracks]) using only Spotify's public pages."""
+    failure = None
+    for n in range(1, tries + 1):
+        if n > 1:
+            pause(3 * (n - 1))
+        failure = None
+        try:
+            if "spotify.link" in url or "spoti.fi" in url:   # short links from the app
+                _, url = http_get(url)
+            m = SP_RE.search(url)
+            if not m:
+                raise ValueError(tr("Unrecognized Spotify link (track, album or playlist)"))
+            kind, sid = m.groups()
+            readers = [lambda: _read_embed(kind, sid)] + ([lambda: _read_meta(sid)] if kind == "track" else [])
+            for read in readers:
+                try:
+                    name, tracks = read()
+                except Exception as e:  # noqa: BLE001  → next reader, then next attempt
+                    failure = e
+                    log(f"Public page, attempt {n}/{tries}: {e!r}")
+                    continue
+                tracks = [t for t in tracks if t["title"]]
+                if tracks:
+                    return name, tracks
+                log(f"Public page, attempt {n}/{tries}: it loaded, but without a track list")
+        except ValueError:
+            raise
+        except Exception as e:  # noqa: BLE001  → the short link didn't resolve
+            failure = e
+            log(f"Short link, attempt {n}/{tries}: {e!r}")
+        if isinstance(failure, urllib.error.HTTPError) and failure.code in (400, 401, 404):
+            failure = None   # it doesn't exist or it's private: retrying won't change that
+            break
+    if failure is not None:
+        raise RuntimeError(tr("Couldn't reach Spotify's public page: {err}", err=error_text(failure)))
+    raise RuntimeError(tr("Couldn't read Spotify's public page (private playlist?)"))
+
+
+DOUBTFUL = 40   # from this score on, the result is probably another version (length or title don't fit)
+
+
+def rank_matches(entries: list[dict], t: dict) -> list[tuple[float, dict]]:
+    """Sorts YouTube results, best first: duration, official channel (- Topic), no odd versions."""
+    tl, ranked = t["title"].lower(), []
     artist = (t["artists"][0] if t["artists"] else "").lower()
+    words = re.findall(r"\w{3,}", tl)[:3]
     for e in entries:
         if not e or not e.get("id"):
             continue
@@ -332,11 +479,17 @@ def pick_match(entries: list[dict], t: dict) -> dict | None:
             score -= 15
         if artist and artist in f"{title} {ch}":
             score -= 5
-        if not any(w in title for w in re.findall(r"\w{3,}", tl)[:3]):
+        if words and not any(w in title for w in words):
             score += 30
-        if best is None or score < best[0]:
-            best = (score, e)
-    return best[1] if best else None
+        ranked.append((score, e))
+    return sorted(ranked, key=lambda x: x[0])
+
+
+def plain_title(title: str) -> str:
+    """Title without "(Remastered 2026)", "[Deluxe]" or "- 2011 Remaster", for a second search."""
+    short = re.sub(r"\s*[(\[][^)\]]*[)\]]", "", title)
+    short = re.sub(r"\s+-\s+[^-]*(?:remaster|version|versión|edit|mix)[^-]*$", "", short, flags=re.I)
+    return short.strip() or title
 
 
 def enrich_cover(t: dict):
@@ -344,7 +497,7 @@ def enrich_cover(t: dict):
     if t.get("cover") or not str(t.get("uri", "")).startswith("spotify:track:"):
         return
     try:
-        _, one = spotify_tracks(t["uri"])
+        _, one = spotify_tracks(t["uri"], tries=2)
         t["cover"] = one[0].get("cover", "")
         t["album"] = t.get("album") or one[0].get("album", "")
     except Exception:  # noqa: BLE001
@@ -486,25 +639,91 @@ class ConvertTask(QRunnable):
         return proc.returncode == 0, err[:160], remux
 
 
-class DownloadTask(QRunnable):
-    def __init__(self, jid, url, mode, playlist, out_dir: Path, bus: Bus, cancel: Cancel):
-        super().__init__()
-        self.jid, self.url, self.mode, self.playlist, self.out_dir, self.bus, self.cancel = \
-            jid, url, mode, playlist, out_dir, bus, cancel
+class Job:
+    """One download row: what was asked, what is done and what failed. Retrying continues from here."""
+
+    def __init__(self, url, mode, playlist, out_dir: Path):
+        self.url, self.mode, self.playlist, self.out_dir = url, mode, playlist, out_dir
+        self.name, self.tracks = "", []
+        self.done: dict[int, Path] = {}
+        self.failed: dict[int, Failure] = {}
+        self.doubts: dict[int, str] = {}     # downloaded, but it may be another version
+        self.archive: set[str] = set()       # videos yt-dlp already finished (other sites)
         self.last = ""
+        self.broken = False                  # it failed as a whole, before reaching any track
+        self.canceled = False
+        self.log = JobLog()
+
+    @property
+    def partial(self) -> bool:
+        return bool(self.failed or self.doubts or len(self.tracks) >= PUBLIC_PAGE_LIMIT)
+
+    @property
+    def can_retry(self) -> bool:
+        if self.canceled or self.broken:
+            return True
+        return any(f.kind != "invalid" for f in self.failed.values())
+
+
+class DownloadTask(QRunnable):
+    WAITS = {"blocked": (10, 20), "notfound": (1, 2)}
+    BLOCK_LIMIT = 3      # tracks in a row rejected by YouTube before giving up: insisting makes it worse
+    ROUND_PAUSE = 8
+
+    def __init__(self, jid, job: Job, bus: Bus, cancel: Cancel):
+        super().__init__()
+        self.jid, self.job, self.bus, self.cancel = jid, job, bus, cancel
 
     def run(self):
+        job, log = self.job, self.job.log
+        job.canceled = job.broken = False
+        ok, msg, out = False, "", ""
         try:
-            if is_spotify(self.url):
-                return self._spotify()
-            self._ytdlp()
+            import yt_dlp
+            log.write(f"{APP} {__version__} · yt-dlp {yt_dlp.version.__version__} · {time.strftime('%Y-%m-%d')}")
+            log.write(f"{job.url} → {job.mode.upper()} · {job.out_dir}")
+            self._check()
+            ok, msg, out = self._tracks() if is_spotify(job.url) else self._web()
+        except Canceled:
+            n = len(job.tracks)
+            msg = tr("Canceled · {ok}/{n} downloaded", ok=len(job.done), n=n) if n > 1 else tr("Canceled")
         except Exception as e:  # noqa: BLE001
-            msg = tr("Canceled") if self.cancel.flag.is_set() else str(e).replace("ERROR: ", "")[:200]
-            self.bus.finished.emit(self.jid, False, msg, "")
+            job.broken = not isinstance(e, ValueError)   # ValueError = the link itself is wrong
+            msg = error_text(e)[:200]
+            log.write(traceback.format_exc())
+        job.canceled = self.cancel.flag.is_set() and not ok
+        log.write(msg)
+        log.write("")
+        log.save()
+        self.bus.finished.emit(self.jid, ok, msg, out)
 
-    def _ytdlp(self):
+    # ── helpers ──
+    def _check(self):
+        if self.cancel.flag.is_set():
+            raise Canceled
+
+    def _pause(self, seconds):
+        if self.cancel.flag.wait(seconds):
+            raise Canceled
+
+    def _say(self, frac, text):
+        self.bus.progress.emit(self.jid, frac, text)
+
+    def _wait_for(self, kind, attempt):
+        return self.WAITS.get(kind, (2, 5))[min(attempt, 2) - 1]
+
+    def _base_opts(self) -> dict:
+        opts = {"quiet": True, "noprogress": True, "logger": self.job.log, "socket_timeout": 30,
+                "retries": 5, "fragment_retries": 5}
+        if FFMPEG:
+            opts["ffmpeg_location"] = str(Path(FFMPEG).parent)
+        return opts
+
+    # ── YouTube and other sites ──
+    def _web(self):
         import yt_dlp
         from yt_dlp.utils import DownloadCancelled
+        job, log = self.job, self.job.log
 
         def hook(d):
             if self.cancel.flag.is_set():
@@ -516,124 +735,243 @@ class DownloadTask(QRunnable):
                 spd = d.get("speed")
                 spd_t = f" · {spd / 1_048_576:.1f} MB/s" if spd else ""
                 if total:
-                    self.bus.progress.emit(self.jid, done / total, f"{done / total * 100:.0f}%{spd_t} · {title}")
+                    self._say(done / total, f"{done / total * 100:.0f}%{spd_t} · {title}")
                 else:
-                    self.bus.progress.emit(self.jid, -1, tr("Downloading…") + f"{spd_t} · {title}")
+                    self._say(-1, tr("Downloading…") + f"{spd_t} · {title}")
             elif d["status"] == "finished":
-                self.bus.progress.emit(self.jid, -1, tr("Processing with FFmpeg…") + f" · {title}")
+                self._say(-1, tr("Processing with FFmpeg…") + f" · {title}")
 
         def pp_hook(d):
             if d.get("status") == "finished":
                 fp = (d.get("info_dict") or {}).get("filepath")
                 if fp:
-                    self.last = fp
+                    job.last = fp
 
         opts = {
-            "outtmpl": str(self.out_dir / "%(title)s.%(ext)s"),
+            **self._base_opts(),
+            "outtmpl": str(job.out_dir).replace("%", "%%") + os.sep + "%(title)s.%(ext)s",
             "windowsfilenames": True,
-            "noplaylist": not self.playlist,
+            "noplaylist": not job.playlist,
             "progress_hooks": [hook],
             "postprocessor_hooks": [pp_hook],
-            "quiet": True, "no_warnings": True, "noprogress": True,
-            "ignoreerrors": "only_download" if self.playlist else False,
+            "ignoreerrors": "only_download" if job.playlist else False,
+            "download_archive": job.archive,   # so a retry only repeats what failed
         }
-        if FFMPEG:
-            opts["ffmpeg_location"] = str(Path(FFMPEG).parent)
-        if self.mode in ("mp3", "m4a"):
-            pps = [{"key": "FFmpegExtractAudio", "preferredcodec": self.mode,
-                    "preferredquality": "0" if self.mode == "mp3" else "256"},
+        if job.mode in ("mp3", "m4a"):
+            pps = [{"key": "FFmpegExtractAudio", "preferredcodec": job.mode,
+                    "preferredquality": "0" if job.mode == "mp3" else "256"},
                    {"key": "FFmpegMetadata"}]
-            if self.mode == "mp3":  # embedded cover art (FFmpeg only, no extra dependencies)
+            if job.mode == "mp3":  # embedded cover art (FFmpeg only, no extra dependencies)
                 opts["writethumbnail"] = True
                 pps.append({"key": "EmbedThumbnail"})
             opts.update(format="bestaudio/best", postprocessors=pps)
         else:
             opts.update(format="bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b",
                         merge_output_format="mp4")
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            code = ydl.download([self.url])
-        if self.cancel.flag.is_set():
-            return self.bus.finished.emit(self.jid, False, tr("Canceled"), "")
-        out = self.last or str(self.out_dir)
-        self.bus.finished.emit(self.jid, code == 0, tr("Done") if code == 0 else tr("Finished with errors"), out)
 
-    def _spotify(self):
+        tries = 3
+        for n in range(1, tries + 1):
+            self._check()
+            log.errors.clear()
+            log.write(f"Attempt {n}/{tries}")
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    code = ydl.download([job.url])
+            except DownloadCancelled:
+                raise Canceled from None
+            except Exception as e:  # noqa: BLE001
+                code = 1
+                if not log.errors:
+                    log.error(str(e) or repr(e))
+            self._check()
+            errors = list(dict.fromkeys(log.errors)) if code else []
+            kinds = {classify(e) for e in errors}
+            if not code or n == tries or (kinds and kinds <= PERMANENT):
+                break
+            wait = max(self._wait_for(k, n) for k in kinds or {"other"})
+            self._say(-1, tr("Attempt {a} failed, retrying in {s} s…", a=n, s=wait))
+            self._pause(wait)
+
+        job.failed.clear()
+        for i, err in enumerate(errors):
+            m = re.match(r"\[([^\]]+)\] ([^:\s]+): (.*)", err, re.S)
+            job.failed[i] = Failure(f"{m[1]} · {m[2]}" if m else job.url, classify(err), m[3] if m else err)
+        if not code:
+            return True, tr("Done"), job.last or str(job.out_dir)
+        if not job.playlist and job.failed:
+            return False, job.failed[0].reason(), ""
+        msg = tr("Finished with errors") + (f" · {len(job.failed)}" if job.failed else "")
+        return bool(job.last), msg, job.last
+
+    # ── track lists: each track is searched on YouTube ──
+    def _tracks(self):
+        job, log = self.job, self.job.log
+        if not job.tracks:
+            self._say(-1, tr("Reading the Spotify link…"))
+            job.name, job.tracks = spotify_tracks(job.url, tries=3, pause=self._pause, log=log.write)
+            log.write(f"{job.name}: {len(job.tracks)} tracks")
+        n = len(job.tracks)
+        folder = job.out_dir / safe_name(job.name) if n > 1 and job.name else job.out_dir
+        folder.mkdir(parents=True, exist_ok=True)
+        job.failed.clear()
+        work = Path(tempfile.mkdtemp(prefix="morph_"))   # only finished files reach the user's folder
+        try:
+            if self._round(folder, work, tries=3):
+                again = [i for i, f in job.failed.items() if f.kind not in PERMANENT]
+                if again and n > 1:
+                    log.write(f"Second round for {len(again)} tracks")
+                    self._say(-1, tr("Second try for {k} tracks in a few seconds…", k=len(again)))
+                    self._pause(self.ROUND_PAUSE)
+                    self._round(folder, work, tries=2, only=again)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        job.failed = dict(sorted(job.failed.items()))
+        if n == 1:
+            if job.done:
+                return True, tr("Done") + (" · " + tr("check that it's the right version") if job.doubts else ""), str(job.done[0])
+            return False, job.failed[0].reason(), ""
+
+        def names(fails):
+            return ", ".join(f.label for f in fails[:3]) + ("…" if len(fails) > 3 else "")
+        missing = [f for f in job.failed.values() if f.kind == "notfound"]
+        failed = [f for f in job.failed.values() if f.kind != "notfound"]
+        parts = [tr("{ok}/{n} tracks", ok=len(job.done), n=n)]
+        if failed:
+            parts.append(tr("failed: {names}", names=names(failed)))
+        if missing:
+            parts.append(tr("not found: {names}", names=names(missing)))
+        if job.doubts:
+            parts.append(tr("{k} to check", k=len(job.doubts)))
+        if n >= PUBLIC_PAGE_LIMIT:
+            parts.append(tr("Spotify only shows the first {n} tracks", n=n))
+        return bool(job.done), " · ".join(parts), str(folder)
+
+    def _round(self, folder, work, tries, only=None) -> bool:
+        """Goes through the pending tracks once. False if YouTube is blocking us and it had to stop."""
+        job = self.job
+        pending = [i for i in (range(len(job.tracks)) if only is None else only) if i not in job.done]
+        blocked = 0
+        for pos, i in enumerate(pending):
+            self._check()
+            fail = self._one(i, folder, work, tries)
+            if fail is None:
+                job.failed.pop(i, None)
+                blocked = 0
+                continue
+            job.failed[i] = fail
+            blocked = blocked + 1 if fail.kind == "blocked" else 0
+            if blocked >= self.BLOCK_LIMIT:
+                job.log.write(f"YouTube rejected {blocked} tracks in a row: stopping here")
+                for j in pending[pos + 1:]:
+                    job.failed[j] = Failure(self._label(job.tracks[j]), "blocked", fail.error)
+                return False
+        return True
+
+    @staticmethod
+    def _label(t) -> str:
+        artist = ", ".join(t["artists"])
+        return f"{artist} - {t['title']}" if artist else t["title"]
+
+    def _one(self, i, folder, work, tries) -> Failure | None:
+        """Downloads one track, retrying and falling back to the next best result. None = done."""
+        from yt_dlp.utils import DownloadCancelled
+        job, log = self.job, self.job.log
+        t, n = job.tracks[i], len(job.tracks)
+        fmt = "m4a" if job.mode == "m4a" else "mp3"
+        label_ = self._label(t)
+        final = folder / f"{safe_name(label_)}.{fmt}"
+        pre = f"{i + 1}/{n} · " if n > 1 else ""
+        frac = i / n if n > 1 else -1
+        if final.exists():
+            if not has_cover(final):   # downloaded earlier without cover art → add it
+                self._say(frac, pre + tr("Adding cover art") + f" · {label_}")
+                enrich_cover(t)
+                if t.get("cover"):
+                    tag_audio(final, t, t.get("num"))
+            job.done[i] = final
+            log.write(f"[{i + 1}/{n}] {label_}: already there")
+            return None
+
+        log.write(f"[{i + 1}/{n}] {label_}")
+        matches, pick, fail = [], 0, None
+        for a in range(1, tries + 1):
+            self._check()
+            try:
+                if not matches:
+                    self._say(frac, pre + tr("Searching: {name}", name=label_))
+                    matches, pick = self._search(t, short=a > 1), 0
+                score, hit = matches[pick]
+                log.write(f"  Attempt {a}/{tries}: {hit.get('title')} · {hit.get('channel') or hit.get('uploader')} · "
+                          f"{fmt_time(hit.get('duration') or 0)} (track: {fmt_time(t['duration'])}) · {hit['id']}")
+                src = self._fetch(hit, work, f"track{i}", fmt, i, n, pre, label_)
+                self._say((i + 0.95) / n, pre + tr("Tags and cover art") + f" · {label_}")
+                enrich_cover(t)
+                tag_audio(src, t, t.get("num"))
+                part = final.with_name(final.name + ".part")
+                shutil.move(str(src), str(part))
+                os.replace(part, final)
+                job.done[i] = final
+                job.doubts.pop(i, None)
+                if score >= DOUBTFUL:
+                    job.doubts[i] = f"{label_}  →  {hit.get('title')} ({fmt_time(hit.get('duration') or 0)})"
+                    log.write("  Doubtful match: the length or the title don't fit")
+                return None
+            except (Canceled, DownloadCancelled):
+                raise Canceled from None
+            except Exception as e:  # noqa: BLE001
+                self._check()
+                fail = Failure(label_, classify(e), error_text(e))
+                log.write(f"  Attempt {a}/{tries} failed ({fail.kind}): {fail.error}")
+            if fail.kind in PERMANENT:       # that video is a dead end → next result, no waiting
+                pick += 1
+                if pick >= len(matches):
+                    break
+                continue
+            if a >= 2 and pick + 1 < len(matches) and fail.kind != "blocked":
+                pick += 1
+            if a < tries:
+                wait = self._wait_for(fail.kind, a)
+                self._say(frac, pre + tr("Attempt {a} failed, retrying in {s} s…", a=a, s=wait) + f" · {label_}")
+                self._pause(wait)
+        return fail
+
+    def _search(self, t, short=False) -> list[tuple[float, dict]]:
+        """Best result plus the alternatives that also fit the track."""
+        import yt_dlp
+        title = plain_title(t["title"]) if short else t["title"]
+        q = f"{t['artists'][0]} - {title}" if t["artists"] else title
+        with yt_dlp.YoutubeDL({**self._base_opts(), "extract_flat": "in_playlist", "skip_download": True}) as ydl:
+            res = ydl.extract_info(f"ytsearch6:{q}", download=False) or {}
+        ranked = rank_matches(list(res.get("entries") or []), t)
+        if not ranked:
+            raise NotFound(f"No results for: {q}")
+        return ranked[:1] + [m for m in ranked[1:3] if m[0] < DOUBTFUL]
+
+    def _fetch(self, hit, work, stem, fmt, i, n, pre, label_) -> Path:
         import yt_dlp
         from yt_dlp.utils import DownloadCancelled
-        fmt = "m4a" if self.mode == "m4a" else "mp3"
-        self.bus.progress.emit(self.jid, -1, tr("Reading the Spotify link…"))
-        name, tracks = spotify_tracks(self.url)
-        n = len(tracks)
-        folder = self.out_dir / safe_name(name) if n > 1 and name else self.out_dir
-        folder.mkdir(parents=True, exist_ok=True)
-        base = {"quiet": True, "no_warnings": True, "noprogress": True}
-        if FFMPEG:
-            base["ffmpeg_location"] = str(Path(FFMPEG).parent)
-        ok, missing, last = 0, [], ""
-        for i, t in enumerate(tracks, 1):
+        for old in work.glob(f"{stem}.*"):
+            old.unlink(missing_ok=True)
+
+        def hook(d):
             if self.cancel.flag.is_set():
-                break
-            artist = ", ".join(t["artists"])
-            label_ = f"{artist} - {t['title']}" if artist else t["title"]
-            stem = safe_name(label_)
-            done_path = folder / f"{stem}.{fmt}"
-            pre = f"{i}/{n} · " if n > 1 else ""
-            if done_path.exists():
-                ok += 1
-                last = str(done_path)
-                if not has_cover(done_path):   # downloaded earlier without cover art → add it
-                    self.bus.progress.emit(self.jid, (i - 1) / n if n > 1 else -1, pre + tr("Adding cover art") + f" · {label_}")
-                    enrich_cover(t)
-                    if t.get("cover"):
-                        tag_audio(done_path, t, t.get("num"))
-                continue
-            self.bus.progress.emit(self.jid, (i - 1) / n if n > 1 else -1, pre + tr("Searching: {name}", name=label_))
-            try:
-                q = f"{t['artists'][0]} - {t['title']}" if t["artists"] else t["title"]
-                with yt_dlp.YoutubeDL({**base, "extract_flat": "in_playlist", "skip_download": True}) as ydl:
-                    res = ydl.extract_info(f"ytsearch6:{q}", download=False) or {}
-                hit = pick_match(res.get("entries") or [], t)
-                if not hit:
-                    missing.append(label_)
-                    continue
+                raise DownloadCancelled()
+            if d["status"] == "downloading":
+                tot = d.get("total_bytes") or d.get("total_bytes_estimate")
+                frac = d.get("downloaded_bytes", 0) / tot if tot else 0
+                self._say((i + frac * 0.9) / n, f"{pre}{frac * 100:.0f}% · {label_}")
 
-                def hook(d, i=i):
-                    if self.cancel.flag.is_set():
-                        raise DownloadCancelled()
-                    if d["status"] == "downloading":
-                        tot = d.get("total_bytes") or d.get("total_bytes_estimate")
-                        frac = d.get("downloaded_bytes", 0) / tot if tot else 0
-                        self.bus.progress.emit(self.jid, ((i - 1) + frac * 0.9) / n,
-                                               f"{pre}{frac * 100:.0f}% · {label_}")
-
-                opts = {**base, "format": "bestaudio/best", "outtmpl": str(folder / f"{stem}.%(ext)s"),
-                        "progress_hooks": [hook],
-                        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": fmt,
-                                            "preferredquality": "0" if fmt == "mp3" else "256"}]}
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    ydl.download([f"https://www.youtube.com/watch?v={hit['id']}"])
-                if done_path.exists():
-                    self.bus.progress.emit(self.jid, (i - 0.05) / n, pre + tr("Tags and cover art") + f" · {label_}")
-                    enrich_cover(t)
-                    tag_audio(done_path, t, t.get("num"))
-                    ok += 1
-                    last = str(done_path)
-                else:
-                    missing.append(label_)
-            except DownloadCancelled:
-                break
-            except Exception:  # noqa: BLE001
-                if self.cancel.flag.is_set():
-                    break
-                missing.append(label_)
-        if self.cancel.flag.is_set():
-            return self.bus.finished.emit(self.jid, False, tr("Canceled · {ok}/{n} downloaded", ok=ok, n=n), str(folder))
-        if n == 1:
-            msg = tr("Done") if ok else tr("Couldn't find that track on YouTube")
-            return self.bus.finished.emit(self.jid, bool(ok), msg, last)
-        msg = tr("{ok}/{n} tracks", ok=ok, n=n) + (" · " + tr("not found: {names}", names=", ".join(missing[:3]) + ("…" if len(missing) > 3 else ""))
-                                    if missing else "")
-        self.bus.finished.emit(self.jid, ok > 0, msg, str(folder))
+        opts = {**self._base_opts(), "format": "bestaudio/best",
+                "outtmpl": str(work).replace("%", "%%") + os.sep + f"{stem}.%(ext)s",
+                "progress_hooks": [hook],
+                "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": fmt,
+                                    "preferredquality": "0" if fmt == "mp3" else "256"}]}
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([f"https://www.youtube.com/watch?v={hit['id']}"])
+        out = work / f"{stem}.{fmt}"
+        if not out.exists():
+            raise RuntimeError("yt-dlp finished without producing the file")
+        return out
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -643,7 +981,7 @@ class DownloadTask(QRunnable):
 BG, SURFACE, SURFACE2, BORDER = "#0B0D10", "#161A20", "#1D222A", "#232833"
 TEXT, MUTED = "#E6E8ED", "#9CA3AF"
 CYAN, BLUE, VIOLET, CORAL = "#00E5FF", "#2F6BFF", "#6E1BFF", "#FC615E"
-ACCENT, ACCENT_INK, DANGER, OK = "#4C8DFF", "#FFFFFF", CORAL, "#34D399"
+ACCENT, ACCENT_INK, DANGER, OK, WARN = "#4C8DFF", "#FFFFFF", CORAL, "#34D399", "#FBBF24"
 GRAD = f"qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {CYAN}, stop:0.5 {BLUE}, stop:1 {VIOLET})"
 GRAD_H = "qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #4CF0FF, stop:0.5 #5A8BFF, stop:1 #8F55FF)"
 
@@ -703,16 +1041,27 @@ QLabel#rowTitle {{ font-size:13px; font-weight:600; }}
 QLabel#rowSub {{ font-size:11px; color:{MUTED}; }}
 QLabel#rowSub[state="ok"] {{ color:{OK}; }}
 QLabel#rowSub[state="err"] {{ color:{DANGER}; }}
+QLabel#rowSub[state="warn"] {{ color:{WARN}; }}
 QProgressBar {{ background:{SURFACE2}; border:none; border-radius:2px; max-height:4px; min-height:4px; }}
 QProgressBar::chunk {{ background:qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {CYAN}, stop:1 {VIOLET}); border-radius:2px; }}
 QProgressBar[state="ok"]::chunk {{ background:{OK}; }}
 QProgressBar[state="err"]::chunk {{ background:{DANGER}; }}
+QProgressBar[state="warn"]::chunk {{ background:{WARN}; }}
+
+QDialog#report {{ background:{BG}; }}
+QLabel#failName {{ font-size:13px; font-weight:600; }}
+QLabel#failWhy {{ font-size:12px; color:{MUTED}; }}
+QPlainTextEdit#log {{ background:{SURFACE}; border:1px solid {BORDER}; border-radius:12px; padding:8px;
+                     font-family:'Cascadia Mono','Consolas',monospace; font-size:11px; color:{MUTED};
+                     selection-background-color:{BLUE}; selection-color:#FFFFFF; }}
 
 QScrollArea {{ background:transparent; border:none; }}
 QScrollArea > QWidget > QWidget {{ background:transparent; }}
 QScrollBar:vertical {{ background:transparent; width:8px; margin:2px; }}
 QScrollBar::handle:vertical {{ background:{BORDER}; border-radius:4px; min-height:30px; }}
-QScrollBar::add-line, QScrollBar::sub-line {{ height:0; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ height:0; width:0; }}
+QScrollBar:horizontal {{ background:transparent; height:8px; margin:2px; }}
+QScrollBar::handle:horizontal {{ background:{BORDER}; border-radius:4px; min-width:30px; }}
 QToolTip {{ background:{SURFACE2}; color:{TEXT}; border:1px solid {BORDER}; padding:6px; border-radius:6px; }}
 """
 
@@ -799,6 +1148,20 @@ class Row(QFrame):
         mid.addWidget(self.bar)
         mid.addWidget(self.sub)
         lay.addLayout(mid, 1)
+        self.job: Job | None = None          # downloads only
+        self.retry_btn = QPushButton()
+        self.retry_btn.setIcon(icon("retry", TEXT, CYAN))
+        self.retry_btn.setObjectName("ghost")
+        self.retry_btn.setCursor(Qt.PointingHandCursor)
+        self.retry_btn.hide()
+        lay.addWidget(self.retry_btn)
+        self.log_btn = QPushButton("")
+        self.log_btn.setIcon(icon("log", TEXT, CYAN))
+        self.log_btn.setObjectName("ghost")
+        self.log_btn.setCursor(Qt.PointingHandCursor)
+        self.log_btn.setToolTip(tr("Show the full log"))
+        self.log_btn.hide()
+        lay.addWidget(self.log_btn)
         self.open_btn = QPushButton(tr("Open"))
         self.open_btn.setIcon(icon("open", TEXT, CYAN))
         self.open_btn.setObjectName("ghost")
@@ -832,21 +1195,31 @@ class Row(QFrame):
         repolish(self.sub, state="")
 
     def set_done(self, ok, text, path):
+        state = "err" if not ok else "warn" if self.job and self.job.partial else "ok"
         self.bar.setRange(0, 1000)
         self.bar.setValue(1000)
-        repolish(self.bar, state="ok" if ok else "err")
+        repolish(self.bar, state=state)
         self.sub.setText(text)
         self.sub.setToolTip(text)
-        repolish(self.sub, state="ok" if ok else "err")
+        repolish(self.sub, state=state)
+        if self.job:
+            k = len(self.job.failed)
+            self.retry_btn.setText(tr("Resume") if self.job.canceled else tr("Retry") + (f" ({k})" if k > 1 else ""))
+            self.retry_btn.setVisible(self.job.can_retry)
+            self.log_btn.setVisible(state != "ok" and not self.job.canceled)
         self.out_path = path
         self.open_btn.setVisible(ok and bool(path))
         p = Path(path) if path else None
-        self.an_btn.setVisible(bool(ok and p and (p.is_dir() or p.suffix.lower().lstrip(".") in MEDIA_EXT - {"gif"})))
+        busy = not self.retry_btn.isHidden()   # with Retry on the row there is no room for Analyze
+        self.an_btn.setVisible(bool(ok and not busy and p and (p.is_dir() or p.suffix.lower().lstrip(".") in MEDIA_EXT - {"gif"})))
 
     def reset(self):
         self.bar.setRange(0, 1000)
         self.bar.setValue(0)
         repolish(self.bar, state="")
+        self.sub.setToolTip("")
+        self.retry_btn.hide()
+        self.log_btn.hide()
         self.open_btn.hide()
         self.an_btn.hide()
 
@@ -876,6 +1249,88 @@ class RowList(QScrollArea):
     def remove(self, row):
         self.v.removeWidget(row)
         row.deleteLater()
+
+
+class ReportDialog(QDialog):
+    """What failed and why, the full log, and the offer to try only those tracks again."""
+    retry = Signal(int)
+
+    def __init__(self, jid, job: Job, parent=None):
+        super().__init__(parent)
+        self.setObjectName("report")
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setWindowTitle(f"{APP} · {job.name or tr('Download')}")
+        self.resize(720, 600)
+        self.job = job
+        v = QVBoxLayout(self)
+        v.setContentsMargins(22, 20, 22, 18)
+        v.setSpacing(10)
+        k, n = len(job.failed), len(job.tracks)
+        if k and n > 1:
+            head = tr("{k} of {n} tracks couldn't be downloaded", k=k, n=n)
+        elif k or job.broken:
+            head = tr("The download failed")
+        else:
+            head = tr("Download log")
+        v.addWidget(label(head, "dropTitle"))
+        if k and job.can_retry:
+            ask = label(tr("Morph already tried several times. Do you want to try only what failed again?"), "hint")
+            ask.setWordWrap(True)
+            v.addWidget(ask)
+
+        items = [(f.label, f.reason()) for f in job.failed.values()]
+        items += [(d, tr("Downloaded, but it may be another version. Give it a listen")) for d in job.doubts.values()]
+        if items:
+            rows = RowList()
+            for name, why in items:
+                box = QFrame()
+                box.setObjectName("row")
+                b = QVBoxLayout(box)
+                b.setContentsMargins(14, 9, 14, 9)
+                b.setSpacing(2)
+                for text, style in ((name, "failName"), (why, "failWhy")):
+                    lb = label(text, style)
+                    lb.setTextFormat(Qt.PlainText)
+                    lb.setWordWrap(True)
+                    lb.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                    b.addWidget(lb)
+                rows.add(box)
+            rows.setFixedHeight(min(210, 62 * len(items)))
+            v.addWidget(rows)
+
+        v.addWidget(label(tr("Full log"), "hint"))
+        self.log = QPlainTextEdit(job.log.text())
+        self.log.setObjectName("log")
+        self.log.setReadOnly(True)
+        self.log.setLineWrapMode(QPlainTextEdit.NoWrap)
+        v.addWidget(self.log, 1)
+
+        h = QHBoxLayout()
+        h.setSpacing(8)
+        copy = QPushButton(" " + tr("Copy log"))
+        copy.setIcon(icon("paste", TEXT, CYAN))
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(job.log.text()))
+        folder = QPushButton(" " + tr("Log folder"))
+        folder.setIcon(icon("folder", TEXT, CYAN))
+        folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_dir()))))
+        close = QPushButton(tr("Close"))
+        close.clicked.connect(self.close)
+        for b in (copy, folder, close):
+            b.setObjectName("ghost")
+            b.setCursor(Qt.PointingHandCursor)
+            b.setAutoDefault(False)
+        h.addWidget(copy)
+        h.addWidget(folder)
+        h.addStretch(1)
+        h.addWidget(close)
+        if job.can_retry:
+            go = QPushButton(tr("Try again") + (f" ({k})" if k > 1 else ""))
+            go.setObjectName("primary")
+            go.setCursor(Qt.PointingHandCursor)
+            go.setDefault(True)
+            go.clicked.connect(lambda: (self.retry.emit(jid), self.close()))
+            h.addWidget(go)
+        v.addLayout(h)
 
 
 class DropZone(QFrame):
@@ -954,6 +1409,7 @@ class Morph(QWidget):
         self.active_dl: set[int] = set()
         self.cancel_conv = Cancel()
         self.cancel_dl = Cancel()
+        self.reports: dict[int, ReportDialog] = {}
         self.out_dir = self._saved_dir("out_dir", None)
         self.dl_dir = self._saved_dir("dl_dir", Path.home() / "Downloads")
 
@@ -1176,6 +1632,8 @@ class Morph(QWidget):
         if jid in self.active_conv or jid in self.active_dl:
             return  # no quitar trabajos en curso
         self.pending.pop(row, None)
+        if jid in self.reports:
+            self.reports[jid].close()
         if jid is not None:
             self.rows.pop(jid, None)
         (self.conv_list if row.parentWidget() is self.conv_list.widget() else self.dl_list).remove(row)
@@ -1314,20 +1772,46 @@ class Morph(QWidget):
             url = "https://" + url
         mode_key = self.dl_group.checkedButton().property("key")
         mode = {"mp3": "mp3", "m4a": "m4a"}.get(mode_key, "mp4")   # "video" → mp4
-        if not self.active_dl:
-            self.cancel_dl = Cancel()
         jid = self._new_id()
         is_sp = is_spotify(url)
         row = Row(("SPOTIFY" if is_sp else "WEB") + f" → {mode.upper()}", url, tr("Starting…"), self._remove_row)
+        row.job = Job(url, mode, self.playlist.isChecked(), self.dl_dir)
+        row.retry_btn.clicked.connect(lambda: self._launch(jid))
+        row.log_btn.clicked.connect(lambda: self._show_report(jid))
         self.rows[jid] = row
         self.dl_list.add(row)
+        self.url.clear()
+        if not importlib.util.find_spec("yt_dlp"):
+            row.job.failed[0] = Failure(url, "invalid")
+            return self._on_finished(jid, False, tr("yt-dlp is missing:") + '  pip install -U "yt-dlp[default]"', "")
+        self._launch(jid)
+
+    def _launch(self, jid):
+        """Starts a download row, or continues it with whatever is still missing."""
+        row = self.rows.get(jid)
+        if not row or jid in self.active_dl:
+            return
+        if not self.active_dl or self.cancel_dl.flag.is_set():   # never inherit an already fired Cancel
+            self.cancel_dl = Cancel()
+        if jid in self.reports:
+            self.reports[jid].close()
+        row.reset()
         row.set_progress(-1, tr("Starting…"))
         self.active_dl.add(jid)
         self.dl_cancel.show()
-        self.url.clear()
-        if not importlib.util.find_spec("yt_dlp"):
-            return self._on_finished(jid, False, tr("yt-dlp is missing:") + '  pip install -U "yt-dlp[default]"', "")
-        self.pool.start(DownloadTask(jid, url, mode, self.playlist.isChecked(), self.dl_dir, self.bus, self.cancel_dl))
+        self.pool.start(DownloadTask(jid, row.job, self.bus, self.cancel_dl))
+
+    def _show_report(self, jid):
+        row = self.rows.get(jid)
+        if not row or not row.job or jid in self.active_dl:
+            return
+        if jid not in self.reports:
+            d = ReportDialog(jid, row.job, self)
+            d.retry.connect(self._launch)
+            d.finished.connect(lambda _=0: self.reports.pop(jid, None))
+            self.reports[jid] = d
+        self.reports[jid].show()
+        self.reports[jid].raise_()
 
     # ── language ──
     def _change_lang(self, _):
@@ -1355,11 +1839,18 @@ class Morph(QWidget):
         if row:
             if ok and path and Path(path).is_file():
                 row.title.setText(Path(path).name)
+            elif row.job and row.job.name:
+                row.title.setText(row.job.name)
             row.set_done(ok, text, path)
         self.active_conv.discard(jid)
         self.active_dl.discard(jid)
         self.dl_cancel.setVisible(bool(self.active_dl))
         self._refresh_convert_ui()
+        job = row.job if row else None
+        # Ask right away, but never pile up windows: the other rows keep their own Retry and log buttons
+        if job and job.failed and job.can_retry and not job.canceled and not self.reports:
+            self._show_report(jid)
+            QApplication.alert(self)
 
     # ── drag & drop ──
     def dragEnterEvent(self, e):
@@ -1398,7 +1889,6 @@ def QGuiApplicationClipboard() -> str:
 
 def selftest(report: str) -> int:
     """Build self-test: converts with the bundled FFmpeg and checks yt-dlp/Deno."""
-    import time
     lines, ok = [], True
     try:
         d = Path(tempfile.mkdtemp())

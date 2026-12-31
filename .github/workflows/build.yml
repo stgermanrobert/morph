@@ -74,6 +74,15 @@ jobs:
           Copy-Item denodl/deno.exe build_bin/
           & build_bin/deno.exe --version
 
+      - name: Download tests
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: "1"
+        run: |
+          $env:PATH = "$pwd\build_bin;$env:PATH"
+          python -m unittest discover -v tests
+
       - name: PyInstaller
         run: pyinstaller --noconfirm --clean packaging/morph.spec
 

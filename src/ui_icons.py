@@ -42,6 +42,8 @@ _SVG = {
             '<path d="M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1" stroke="{ac}"/>',
     "paste": '<rect x="6" y="5" width="12" height="15" rx="2" stroke="{fg}"/><path d="M9.5 3.5h5v3h-5z" stroke="{ac}"/>',
     "info": '<circle cx="12" cy="12" r="8.5" stroke="{fg}"/><path d="M12 11v5" stroke="{ac}"/><circle cx="12" cy="8" r=".6" fill="{ac}" stroke="{ac}"/>',
+    "retry": '<path d="M20 12a8 8 0 1 1-2.6-5.9L20 8.5" stroke="{fg}"/><path d="M20 3.5v5h-5" stroke="{ac}"/>',
+    "log": '<path d="M6 3.5h8l4.5 4.5v12.5H6z" stroke="{fg}"/><path d="M9.5 12h5.5M9.5 16h5.5" stroke="{ac}"/>',
     "close": '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11" stroke="{fg}"/>',
     "open": '<path d="M14 4h6v6M20 4l-8.5 8.5" stroke="{ac}"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4" stroke="{fg}"/>',
     "analyze": '<path d="M3 12h2M7 9v6M11 6v12M15 9v6" stroke="{fg}"/><circle cx="17.5" cy="15.5" r="3.2" stroke="{ac}"/><path d="m20 18 2 2" stroke="{ac}"/>',
